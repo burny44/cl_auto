@@ -187,12 +187,15 @@ def _send_result_email(
     if learned:
         body += (
             f"\n{'-' * 60}\n"
-            "De verificat în reference/ (adăugate cu verificat = nu):\n"
+            + ("De verificat în Google Sheet (adăugate cu verificat = nu):\n"
+               if references.sheet_configured()
+               else "De verificat în reference/ (adăugate cu verificat = nu):\n")
         )
         labels = references.labels()
         for key, names in learned.items():
             label, filename = labels.get(key, (key, f"{key}.csv"))
-            body += f"{label} ({filename}): " + ", ".join(names) + "\n"
+            where = f"tab {key}" if references.sheet_configured() else filename
+            body += f"{label} ({where}): " + ", ".join(names) + "\n"
     attachments = []
     if not args.no_attachments:
         attachments = [transcript_path, final_path]

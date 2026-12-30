@@ -103,6 +103,22 @@ journalctl --user -u cl_auto.service -n 50 --no-pager
 
 Day-to-day commands: [CHEATSHEET.md](CHEATSHEET.md).
 
+## Reference lists in Google Sheet (optional)
+
+People / locations / organizations can live in a Google Sheet (tabs `people`,
+`locations`, `organizations`) so they can be edited from any device:
+
+1. In the Sheet: Extensions → Apps Script, paste `deploy/apps_script.gs`, save,
+   run `setup` once and copy `REFERENCE_SHEET_KEY=...` from the execution log.
+2. Deploy → New deployment → Web app, *Execute as: Me*, *Who has access: Anyone*;
+   copy the `/exec` URL.
+3. Add `REFERENCE_SHEET_URL` and `REFERENCE_SHEET_KEY` to `config.env`.
+4. Upload the current CSVs once: `python3 -m app.references --seed`.
+
+Every run then downloads the Sheet (mirroring it into `reference/*.csv` as a
+backup) and appends newly found entries to it with `verificat = nu`. If the Sheet
+is unreachable the run continues with the local copy.
+
 ## Layout
 
 ```

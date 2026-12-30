@@ -12,6 +12,13 @@ verificat = "nu" so they can be reviewed (corrected, then switched to "da", or
 deleted) before the next meeting uses them.
 
 "variante" holds alternative spellings / mis-hearings separated by ";".
+
+Google Sheet mode (optional): when REFERENCE_SHEET_URL and REFERENCE_SHEET_KEY
+are set (an Apps Script web app bound to the Sheet, see deploy/apps_script.gs),
+the Sheet is the source of truth. sync_from_sheet() downloads it at the start
+of every run and rewrites the local CSVs as a mirror/backup, and
+add_candidates() appends the new rows to the Sheet as well. If the Sheet can't
+be reached, the run continues with the last local copy.
 """
 
 from __future__ import annotations
@@ -21,6 +28,9 @@ import io
 import json
 import os
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -119,6 +129,88 @@ def _known_keys(rows: list[dict]) -> set[str]:
     return keys
 
 
+# ---------------------------------------------------------------- Google Sheet
+
+class SheetError(RuntimeError):
+    """Raised when the Apps Script web app can't be reached or refuses."""
+
+
+def sheet_configured() -> bool:
+    return bool(os.environ.get("REFERENCE_SHEET_URL", "").strip()
+                and os.environ.get("REFERENCE_SHEET_KEY", "").strip())
+
+
+def _sheet_request(payload: dict | None = None, timeout: int = 60) -> dict:
+    """GET the tables (payload None) or POST an action to the web app."""
+
+    url = os.environ["REFERENCE_SHEET_URL"].strip()
+    key = os.environ["REFERENCE_SHEET_KEY"].strip()
+    if payload is None:
+        request = urllib.request.Request(
+            url + ("&" if "?" in url else "?") + urllib.parse.urlencode({"key": key})
+        )
+    else:
+        # text/plain avoids a CORS preflight and is what Apps Script expects.
+        request = urllib.request.Request(
+            url,
+            data=json.dumps({"key": key, **payload}, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "text/plain;charset=utf-8"},
+            method="POST",
+        )
+    try:
+        # Apps Script answers with a redirect to the real output; urllib
+        # follows it (turning the POST into a GET, which is what Google wants).
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        raise SheetError(f"HTTP {exc.code} from the Sheet web app") from exc
+    except urllib.error.URLError as exc:
+        raise SheetError(f"could not reach the Sheet web app: {exc.reason}") from exc
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        # Usually an HTML login page: the deployment isn't "Anyone" access.
+        raise SheetError("the Sheet web app did not return JSON (check the "
+                         "deployment's access is 'Anyone')") from exc
+    if not data.get("ok"):
+        raise SheetError(f"the Sheet web app refused: {data.get('error')}")
+    return data
+
+
+def sync_from_sheet(log=print) -> bool:
+    """Download every tab and mirror it into reference/*.csv. Returns True on
+    success; on failure logs a warning and keeps the existing local copy."""
+
+    if not sheet_configured():
+        return False
+    try:
+        tables = _sheet_request()["tables"]
+    except SheetError as exc:
+        log(f"WARNING: Google Sheet not available ({exc}); using local CSV copy.")
+        return False
+    counts = []
+    for table in TABLES:
+        rows = tables.get(table.key)
+        if rows is None:
+            log(f"WARNING: tab '{table.key}' missing in the Google Sheet; "
+                "keeping its local CSV.")
+            continue
+        _, delim = load(table.path)
+        save(table.path, rows, table.fields, delim)
+        counts.append(f"{len(rows)} {table.key}")
+    log("Reference lists synced from Google Sheet: " + ", ".join(counts) + ".")
+    return True
+
+
+def seed_sheet(log=print) -> None:
+    """One-time upload of the local CSVs into the (empty) Sheet tabs."""
+
+    tables = {t.key: load(t.path)[0] for t in TABLES}
+    data = _sheet_request({"action": "seed", "tables": tables})
+    log("Seeded Google Sheet: " + ", ".join(
+        f"{n} {k}" for k, n in data.get("added", {}).items()) + ".")
+
+
 # ---------------------------------------------------------------- prompt text
 
 def _entry_line(row: dict, descriptive: tuple[str, ...]) -> str:
@@ -178,10 +270,14 @@ def known_names_json() -> str:
 
 # ---------------------------------------------------------------- learning
 
-def add_candidates(candidates: dict, meeting_date: str) -> dict[str, list[str]]:
-    """Append new entries (verificat = "nu"). Returns {table key: added names}."""
+def add_candidates(
+    candidates: dict, meeting_date: str, log=print
+) -> dict[str, list[str]]:
+    """Append new entries (verificat = "nu") to the local CSVs and, in Google
+    Sheet mode, to the Sheet. Returns {table key: added names}."""
 
     added: dict[str, list[str]] = {}
+    new_rows: dict[str, list[dict]] = {}
     for table in TABLES:
         rows, delim = load(table.path)
         keys = _known_keys(rows)
@@ -206,9 +302,19 @@ def add_candidates(candidates: dict, meeting_date: str) -> dict[str, list[str]]:
             })
             rows.append(row)
             new.append(name)
+            new_rows.setdefault(table.key, []).append(row)
         if new:
             save(table.path, rows, table.fields, delim)
         added[table.key] = new
+
+    if new_rows and sheet_configured():
+        try:
+            _sheet_request({"action": "append", "tables": new_rows})
+            log("  new entries appended to the Google Sheet.")
+        except SheetError as exc:
+            # They're in the local CSVs; the next sync overwrites those, but
+            # the model will simply propose the entries again next meeting.
+            log(f"  WARNING: could not append to the Google Sheet ({exc}).")
     return added
 
 
@@ -216,3 +322,19 @@ def labels() -> dict[str, tuple[str, str]]:
     """{table key: (Romanian label, filename)} for emails / logs."""
 
     return {t.key: (t.label, t.filename) for t in TABLES}
+
+
+if __name__ == "__main__":  # python3 -m app.references --seed | --sync
+    import sys
+
+    from . import config
+
+    config.load_config()
+    if not sheet_configured():
+        sys.exit("Set REFERENCE_SHEET_URL and REFERENCE_SHEET_KEY in config.env first.")
+    if "--seed" in sys.argv:
+        seed_sheet()
+    elif "--sync" in sys.argv:
+        sys.exit(0 if sync_from_sheet() else 1)
+    else:
+        sys.exit("usage: python3 -m app.references --seed | --sync")

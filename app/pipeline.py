@@ -116,6 +116,7 @@ def process_transcript(
     were added to reference/*.csv for manual review.
     """
 
+    references.sync_from_sheet(log=log)
     council = references.reference_text()
     extract_instr = _read_prompt("extract.txt") + "\n\n" + council
     consolidate_instr = _read_prompt("consolidate.txt") + "\n\n" + council
@@ -186,7 +187,7 @@ def learn_references(
         if not isinstance(candidates, dict):
             log("  could not parse the model's answer; skipped.")
             return {}
-        added = references.add_candidates(candidates, meeting_date)
+        added = references.add_candidates(candidates, meeting_date, log=log)
     except Exception as exc:  # learning is a bonus; never break the post
         log(f"  skipped ({exc}).")
         return {}
