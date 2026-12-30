@@ -281,13 +281,18 @@ def fetch_transcript(video: Video, language: str = "ro") -> Transcript:
     the configured player clients. Raises YtDlpError if nothing is available.
     """
 
-    last_error = ""
+    errors: list[str] = []
     for client in PLAYER_CLIENTS:
         with tempfile.TemporaryDirectory(prefix="cl_auto_subs_") as tmp:
             out_template = os.path.join(tmp, "%(id)s.%(ext)s")
             proc = _run(
                 [
                     "--skip-download",
+                    # YouTube increasingly serves no classic video formats to
+                    # some clients (SABR streaming); without this yt-dlp aborts
+                    # with "Requested format is not available" before it ever
+                    # writes the subtitles we actually want.
+                    "--ignore-no-formats-error",
                     "--write-subs",
                     "--write-auto-subs",
                     "--sub-langs",
@@ -313,10 +318,12 @@ def fetch_transcript(video: Video, language: str = "ro") -> Transcript:
                     text=vtt_to_text(raw),
                     auto_generated=auto,
                 )
-            last_error = proc.stderr.strip() or "yt-dlp produced no subtitle files."
+            detail = proc.stderr.strip() or "yt-dlp produced no subtitle files."
+            errors.append(f"[client {client}] {detail}")
 
     raise YtDlpError(
-        f"No '{language}' transcript is available for this video.\n\n{last_error}"
+        f"No '{language}' transcript could be downloaded for this video.\n\n"
+        + "\n\n".join(errors)
     )
 
 
